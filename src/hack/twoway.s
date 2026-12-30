@@ -1,0 +1,1209 @@
+; twoway.s - two-way scrolling for Super Mario Bros. (JU) (PRG0)
+;
+; This is the new 8 KB code bank (MMC3 bank 2). The game itself stays in
+; banks 0, 1, 6 and 7, at the addresses it always had; tools/build.py puts
+; the small hooks into it that call the code here. Only bank 2 is ever
+; switched: it replaces the game's $A000-$BFFF while this code runs, so
+; nothing here may call game code in $A000-$BFFF directly (FarCall does that,
+; with the game's own bank put back first).
+;
+; How it works
+; - The cartridge's 8 KB of work RAM ($6000-$7FFF) keeps a copy of every
+;   column of the area as the game first draws it (the metatile numbers, 13
+;   rows, laid out like the game's own block buffer: one 208-byte block per
+;   page).
+; - The game keeps 32 columns (two screens) in its block buffer and name
+;   tables. Before a column there is drawn over, the copy is brought up to
+;   date from the block buffer, so used blocks, broken bricks and taken coins
+;   stay as they were left.
+; - The camera follows the player both ways. Columns that come back into view
+;   from either side are drawn from the copy, two at a time, with the game's
+;   own drawing routines. Only columns never seen before go through the
+;   game's level parser, as they always did.
+; - Enemies placed in the level data remember whether they left the screen
+;   or were defeated. Those that left come back when the camera returns to
+;   where they were placed; defeated ones stay gone.
+
+.setcpu "6502"
+.macpack longbranch
+.export T_Core, T_Upd, T_Scroll, T_AreaInit, T_Spawn, T_Group, T_TooFar, Init
+.import __WRAMCODE_LOAD__, __WRAMCODE_RUN__
+
+; ------------------------------------------------------------ game RAM
+; (names as in the well-known SMB1 disassembly)
+TempA               = $00
+ObjectOffset        = $08
+Left_Right_Buttons  = $0C
+Enemy_Flag          = $0F       ; ,x  x = 0-5
+Enemy_ID            = $16
+Enemy_MovingDir     = $46
+Player_X_Speed      = $57
+Enemy_X_Speed       = $58
+Player_PageLoc      = $6D
+Enemy_PageLoc       = $6E
+Player_X_Position   = $86
+Enemy_X_Position    = $87
+AreaData            = $E7       ; pointer (past the 2-byte header)
+EnemyData           = $E9       ; pointer
+VRAM_Buffer2_Offset = $0340
+Platform_X_Scroll   = $03A1
+BlockBufferColumnPos = $06A0
+MetatileBuffer      = $06A1     ; 13 bytes
+Player_X_Scroll     = $06FF
+ScreenLeft_PageLoc  = $071A
+ScreenRight_PageLoc = $071B
+ScreenLeft_X_Pos    = $071C
+ScreenRight_X_Pos   = $071D
+AreaParserTaskNum   = $071F
+CurrentNTAddr_High  = $0720
+CurrentNTAddr_Low   = $0721
+ScrollLock          = $0723
+CurrentPageLoc      = $0725
+CurrentColumnPos    = $0726
+EnemyDataOffset     = $0739
+EnemyObjectPageLoc  = $073A
+EnemyObjectPageSel  = $073B
+ScrollThirtyTwo     = $073D
+HorizontalScroll    = $073F
+Player_Pos_ForScroll = $0755
+ScrollAmount        = $0775
+Mirror_PPU_CTRL     = $0778
+SideCollisionTimer  = $0785
+ScrollIntervalTimer = $0795
+
+; ------------------------------------------------------------ game code
+MoveAllSpritesOffscreen = $8220
+RenderAreaGraphics  = $88AE
+RenderAttributeTables = $896A
+AreaParserTaskHandler = $92B0
+AreaParserCore      = $93FC
+BlockBuffLowBounds  = $9504
+ProcessEnemyRecord  = $C144     ; ProcessEnemyData past the frenzy check
+InitEnemyObject     = $C226     ; Enemy_State = 0, then the init routine
+InitGroupMember     = $C26C
+EraseEnemyObject    = $C998
+GetXOffscreenBits   = $F1F6
+GetAreaDataAddrs    = $9C22
+
+; ------------------------------------------------------------ MMC3
+MMC3_Select = $8000
+MMC3_Data   = $8001
+MMC3_Mirror = $A000
+MMC3_WRAM   = $A001
+MMC3_IRQOff = $E000
+
+; ------------------------------------------------------------ work RAM
+RecState  = $6200       ; per enemy-data offset: 0 not seen, 1 on screen,
+                        ; 2 left the screen (can come back), 3 defeated
+RecPage   = $6300       ; page and column of each enemy record
+RecX      = $6400
+MapBase   = $6500       ; 30 pages x 208 bytes = $1860, ends at $7D60
+MAXPAGES  = 30
+WArea     = $7E00       ; this area's data (the game reads it here)
+WEnemy    = $7F00       ; and its enemy data
+LEVEL_BANK = 3          ; where all the levels are kept (tools/build.py)
+
+ST_ACTIVE  = 1
+ST_DORMANT = 2
+ST_DEAD    = 3
+DORMMAX    = 24
+
+.segment "WRAMVARS"
+FarVec:     .res 2
+Fpair:      .res 1      ; first column pair the level parser hasn't done
+WinLo:      .res 1      ; column pairs held in the block buffer: WinLo..WinHi-1
+WinHi:      .res 1
+BackPair:   .res 1      ; the camera can't go left of this pair
+NoBack:     .res 1      ; 1: two-way scrolling is off for this area
+ScrollDir:  .res 1      ; this frame: 1 right, $FF left, 0 none
+MapPair:    .res 1      ; pair being drawn from the copy
+MapStep:    .res 1      ; frames of it left (0: none)
+SlotPage:   .res 32     ; column held in each block-buffer slot ($FF none)
+SlotCol:    .res 32
+SlotRec:    .res 6      ; enemy record of each enemy slot ($FF none)
+SlotID:     .res 6
+DormCount:  .res 1
+DormList:   .res DORMMAX
+; scratch
+tPage:      .res 1
+tCol:       .res 1
+tSlot:      .res 1
+tLp:        .res 1
+tWant:      .res 1
+tMap:       .res 2      ; also used as zero-page-free scratch copies
+tRec:       .res 1
+tFree:      .res 1
+SaveEDO:    .res 1
+SaveEPL:    .res 1
+SaveEPS:    .res 1
+SaveSRX:    .res 1
+SaveSRP:    .res 1
+SaveOO:     .res 1
+SaveCC:     .res 1
+SaveNTL:    .res 1
+SaveNTH:    .res 1
+SaveTN:     .res 1
+WinLeft:    .res 2      ; respawn window, page:x
+WinRight:   .res 2
+FTmp:       .res 1
+
+; zero page we borrow (the game's own scratch bytes)
+ZP_MAP = $04            ; pointer into the copy
+ZP_BB  = $06            ; pointer into the block buffer
+
+; ------------------------------------------------------------ code run from work RAM
+.segment "WRAMCODE"
+
+SwapIn:     pha
+            lda #7
+            sta MMC3_Select
+            lda #2
+            sta MMC3_Data
+            pla
+            rts
+
+SwapOut:    php
+            pha
+            lda #7
+            sta MMC3_Select
+            lda #1
+            sta MMC3_Data
+            pla
+            plp
+            rts
+
+; game code with the game's own $A000 bank, called from here
+FarCall:    jsr SwapOut
+            jsr FarJump
+            jmp SwapIn
+FarJump:    jmp (FarVec)
+
+; A = byte Y of the enemy data (which can be in the game's $A000 bank)
+ReadED:     jsr SwapOut
+            lda (EnemyData),y
+            jmp SwapIn
+
+; the hooks the game calls (tools/build.py puts these addresses in)
+T_Init:     lda #7              ; end of Init: back to the game's bank
+            sta MMC3_Select
+            lda #1
+            sta MMC3_Data
+            jmp MoveAllSpritesOffscreen   ; what the hook replaced in Start
+
+T_Core:     jsr SwapIn          ; AreaParserTasks: parse a column
+            jsr CoreHook
+            jmp SwapOut
+
+T_Upd:      jsr SwapIn          ; UpdScrollVar after its VRAM check
+            jsr NewUpd
+            jmp SwapOut
+
+T_Scroll:   jsr SwapIn          ; ScrollHandler
+            jsr NewScroll
+            jmp SwapOut
+
+; InitializeArea: in place of lda #$0b / sta ColumnSets / jsr GetAreaDataAddrs.
+; The levels live in bank 3: read the area's pointers and header from there,
+; and copy its area and enemy data (256 bytes each, all the game's 8-bit
+; offsets can reach) to work RAM, where the game reads them from then on.
+T_AreaInit: lda #$0b
+            sta $071e           ; ColumnSets
+            lda #7
+            sta MMC3_Select
+            lda #LEVEL_BANK
+            sta MMC3_Data
+            jsr GetAreaDataAddrs
+            ldy #0
+@a:         lda (AreaData),y
+            sta WArea,y
+            iny
+            bne @a
+@e:         lda (EnemyData),y
+            sta WEnemy,y
+            iny
+            bne @e
+            lda #<WArea
+            sta AreaData
+            lda #>WArea
+            sta AreaData+1
+            lda #<WEnemy
+            sta EnemyData
+            lda #>WEnemy
+            sta EnemyData+1
+            jsr SwapIn
+            jsr AreaInitHook
+            jmp SwapOut
+
+T_Spawn:    jsr InitEnemyObject ; ProcessEnemyData spawned an enemy
+            jsr SwapIn
+            jsr SpawnRec
+            jmp SwapOut
+
+T_Group:    jsr InitGroupMember ; one enemy of a group
+            jsr SwapIn
+            jsr SpawnRec
+            jmp SwapOut
+
+T_TooFar:   jsr SwapIn          ; OffscreenBoundsCheck erases an enemy
+            jsr TooFarRec
+            jsr SwapOut
+            bcs @keep
+            jmp EraseEnemyObject
+@keep:      rts
+
+.macro FAR addr
+            lda #<addr
+            sta FarVec
+            lda #>addr
+            sta FarVec+1
+            jsr FarCall
+.endmacro
+
+; ------------------------------------------------------------ entry: set up the cartridge
+.segment "ENTRY"
+; Start ($803C) switches this bank in and JSRs here.
+Init:       lda #$0f            ; the two stores the hook replaced
+            sta $4015
+            lda #$06
+            sta $2001
+            ldx #0              ; CHR as one plain 8 KB, R6 = bank 0
+@regs:      stx MMC3_Select
+            lda MMC3Regs,x
+            sta MMC3_Data
+            inx
+            cpx #7
+            bne @regs
+            lda #0
+            sta MMC3_Mirror     ; vertical mirroring, like the original
+            sta MMC3_IRQOff     ; no IRQs
+            lda #$80
+            sta MMC3_WRAM       ; work RAM on
+            ldx #0
+@copy:      lda __WRAMCODE_LOAD__,x
+            sta __WRAMCODE_RUN__,x
+            inx
+            bne @copy
+            lda #1
+            sta NoBack          ; until an area starts
+            jmp T_Init
+
+MMC3Regs:   .byte 0, 2, 4, 5, 6, 7, 0
+
+.segment "CODE"
+
+; ------------------------------------------------------------ area start
+AreaInitHook:
+            lda ScreenLeft_PageLoc
+            cmp #MAXPAGES
+            lda #0
+            rol a               ; 1 when the area starts past what the copy holds
+            sta NoBack
+            lda ScreenLeft_PageLoc
+            asl a
+            asl a
+            asl a
+            sta BackPair
+            sta WinLo
+            sta WinHi
+            sta Fpair
+            lda #$ff
+            ldx #31
+@slots:     sta SlotPage,x
+            dex
+            bpl @slots
+            jsr ResetEnemyRecords
+            lda #0
+            sta ScrollDir
+            sta MapStep
+            rts
+
+ResetEnemyRecords:
+            lda #$ff
+            ldx #5
+@s:         sta SlotRec,x
+            dex
+            bpl @s
+            lda #0
+            sta DormCount
+            tax
+@r:         sta RecState,x
+            inx
+            bne @r
+            rts
+
+; ------------------------------------------------------------ the level parser does a column
+; Called in place of AreaParserCore from AreaParserTasks, for the column at
+; CurrentPageLoc/CurrentColumnPos (always the first one not parsed yet).
+CoreHook:
+            lda CurrentPageLoc
+            sta tPage
+            lda CurrentColumnPos
+            sta tCol
+            lda BlockBufferColumnPos
+            sta tSlot
+            ; castle loops send the parser four pages back: follow it
+            jsr PairOfTarget
+            cmp Fpair
+            bcs @noLoop
+            jsr Rebase
+@noLoop:
+            jsr EvictSlot
+            FAR AreaParserCore  ; (level data can be in the game's $A000 bank)
+            lda tPage
+            cmp #MAXPAGES
+            bcs @far
+            jsr MapPointer
+            ldx #0
+            ldy #0
+@st:        lda MetatileBuffer,x
+            sta (ZP_MAP),y
+            tya
+            clc
+            adc #16
+            tay
+            inx
+            cpx #13
+            bne @st
+            ldx tSlot
+            lda tPage
+            sta SlotPage,x
+            lda tCol
+            sta SlotCol,x
+            jmp @done
+@far:       lda #1              ; past 30 pages: no going back here
+            sta NoBack
+@done:
+            lda tCol
+            and #1
+            beq @x
+            jsr PairOfTarget    ; second column of a pair: the pair is done
+            clc
+            adc #1
+            sta Fpair
+            sta WinHi
+            sec
+            sbc WinLo
+            cmp #17
+            bcc @x
+            lda WinHi
+            sec
+            sbc #16
+            sta WinLo
+@x:         rts
+
+; A = pair number of tPage/tCol
+PairOfTarget:
+            lda tCol
+            lsr a
+            sta FTmp
+            lda tPage
+            asl a
+            asl a
+            asl a
+            ora FTmp
+            rts
+
+; the parser was sent back (A = its pair): move everything back with it
+Rebase:     sta FTmp
+            lda Fpair
+            sec
+            sbc FTmp            ; pairs moved back
+            pha
+            sta tWant           ; a pair being drawn from the copy moves too
+            lda MapPair
+            sec
+            sbc tWant
+            sta MapPair
+            bcs @mp
+            lda #0              ; (it was left of page 0: drop it)
+            sta MapStep
+@mp:        pla
+            pha
+            lsr a
+            lsr a
+            lsr a
+            sta tLp             ; pages moved back
+            pla
+            sta tWant
+            lda Fpair
+            sec
+            sbc tWant
+            sta Fpair
+            lda WinHi
+            sec
+            sbc tWant
+            sta WinHi
+            lda WinLo
+            sec
+            sbc tWant
+            bcs @lo
+            lda #0
+@lo:        sta WinLo
+            sta BackPair
+            ldx #31
+@sl:        stx tSlot
+            lda SlotPage,x
+            cmp #$ff
+            beq @n
+            cmp #MAXPAGES
+            bcs @drop
+            sta tPage           ; old page (the copy holds the column there)
+            lda SlotCol,x
+            sta tCol
+            jsr MapPointer
+            lda ZP_MAP
+            sta ZP_BB
+            lda ZP_MAP+1
+            sta ZP_BB+1
+            lda tPage
+            sec
+            sbc tLp
+            sta tPage           ; new page
+            ldx tSlot
+            sta SlotPage,x
+            bcc @drop           ; (would be below page 0)
+            jsr MapPointer
+            ldy #0
+@cp:        lda (ZP_BB),y
+            sta (ZP_MAP),y
+            tya
+            clc
+            adc #16
+            tay
+            cpy #208
+            bcc @cp
+            jmp @n
+@drop:      lda #$ff
+            sta SlotPage,x
+@n:         ldx tSlot
+            dex
+            bpl @sl
+            jmp ResetEnemyRecords
+
+; ------------------------------------------------------------ copy <-> block buffer
+; ZP_MAP = copy of column tCol of page tPage (row 0)
+MapPointer: ldx tPage
+            lda PageLo,x
+            clc
+            adc tCol
+            sta ZP_MAP
+            lda PageHi,x
+            adc #0
+            sta ZP_MAP+1
+            rts
+
+; ZP_BB = block buffer slot X (row 0)
+BBPointer:  txa
+            and #$0f
+            sta ZP_BB
+            lda #$05
+            sta ZP_BB+1
+            txa
+            and #$10
+            beq @one
+            lda ZP_BB
+            clc
+            adc #$d0
+            sta ZP_BB
+@one:       rts
+
+; Before slot tSlot gets column tPage/tCol: if it holds another column, put
+; that column's block-buffer state (used blocks, taken coins...) in the copy.
+EvictSlot:  ldx tSlot
+            lda SlotPage,x
+            cmp #$ff
+            beq @none
+            cmp tPage
+            bne @evict
+            lda SlotCol,x
+            cmp tCol
+            beq @none
+@evict:     lda SlotPage,x
+            cmp #MAXPAGES
+            bcs @gone
+            lda tPage           ; MapPointer works on tPage/tCol
+            pha
+            lda tCol
+            pha
+            lda SlotPage,x
+            sta tPage
+            lda SlotCol,x
+            sta tCol
+            jsr MapPointer
+            ldx tSlot
+            jsr BBPointer
+            pla
+            sta tCol
+            pla
+            sta tPage
+            ldy #0
+@row:       lda (ZP_MAP),y
+            jsr Filter
+            cmp (ZP_BB),y
+            beq @same
+            lda (ZP_BB),y
+            sta (ZP_MAP),y
+@same:      tya
+            clc
+            adc #16
+            tay
+            cpy #208
+            bcc @row
+@gone:      ldx tSlot
+            lda #$ff
+            sta SlotPage,x
+@none:      rts
+
+; A = what the block buffer holds for metatile A (as AreaParserCore does)
+Filter:     sta FTmp
+            stx tFree
+            lsr a
+            lsr a
+            lsr a
+            lsr a
+            lsr a
+            lsr a
+            tax
+            lda FTmp
+            cmp BlockBuffLowBounds,x
+            bcs @k
+            lda #0
+@k:         ldx tFree
+            rts
+
+; Draw column pair MapPair from the copy into the block buffer and name
+; tables, a tile column a frame and the attributes after, as the game's own
+; column sets do (so the screen update fits in vertical blank).
+StartPair:  sta MapPair
+            lda #5
+            sta MapStep
+MapStepRun: lda MapPair
+            lsr a
+            lsr a
+            lsr a
+            sta tPage
+            lda MapPair
+            and #7
+            asl a
+            sta tCol
+            lda CurrentColumnPos
+            sta SaveCC
+            lda CurrentNTAddr_Low
+            sta SaveNTL
+            lda CurrentNTAddr_High
+            sta SaveNTH
+            lda AreaParserTaskNum
+            sta SaveTN
+            lda #0
+            sta VRAM_Buffer2_Offset
+            lda tPage
+            cmp #MAXPAGES
+            bcs @end
+            ldx MapStep
+            cpx #3              ; steps 3 and 2: the pair's second column
+            beq @second
+            cpx #2
+            bne @first
+@second:    inc tCol
+@first:     cpx #1
+            beq @attr
+            lda tCol            ; name table address of the left tile column
+            sta CurrentColumnPos
+            asl a
+            ora #$80
+            sta CurrentNTAddr_Low
+            lda tPage
+            and #1
+            asl a
+            asl a
+            ora #$20
+            sta CurrentNTAddr_High
+            txa                 ; steps 5 and 3: get the column, left tiles
+            and #1
+            beq @right
+            jsr PrepColumn
+            lda #1
+            sta AreaParserTaskNum
+            jsr RenderAreaGraphics
+            jmp @end
+@right:     inc CurrentNTAddr_Low   ; steps 4 and 2: right tiles
+            lda #2
+            sta AreaParserTaskNum
+            jsr RenderAreaGraphics
+            jmp @end
+@attr:      lda tCol            ; step 1: attributes (address just past the pair)
+            asl a
+            clc
+            adc #$84
+            sta CurrentNTAddr_Low
+            lda tPage
+            and #1
+            asl a
+            asl a
+            ora #$20
+            sta CurrentNTAddr_High
+            lda CurrentNTAddr_Low
+            and #$1f
+            bne @na
+            lda #$80
+            sta CurrentNTAddr_Low
+            lda CurrentNTAddr_High
+            eor #4
+            sta CurrentNTAddr_High
+@na:        jsr RenderAttributeTables
+@end:       lda SaveCC
+            sta CurrentColumnPos
+            lda SaveNTL
+            sta CurrentNTAddr_Low
+            lda SaveNTH
+            sta CurrentNTAddr_High
+            lda SaveTN
+            sta AreaParserTaskNum
+            dec MapStep
+            rts
+
+; column tPage/tCol from the copy into MetatileBuffer and its block-buffer slot
+PrepColumn: lda tPage
+            and #1
+            asl a
+            asl a
+            asl a
+            asl a
+            ora tCol
+            sta tSlot
+            jsr EvictSlot
+            jsr MapPointer
+            ldx tSlot
+            jsr BBPointer
+            ldx #0
+            ldy #0
+@row:       lda (ZP_MAP),y
+            sta MetatileBuffer,x
+            jsr Filter
+            sta (ZP_BB),y
+            tya
+            clc
+            adc #16
+            tay
+            inx
+            cpx #13
+            bne @row
+            ldx tSlot
+            lda tPage
+            sta SlotPage,x
+            lda tCol
+            sta SlotCol,x
+            rts
+
+; ------------------------------------------------------------ once a frame
+; In place of UpdScrollVar's column-set logic (its VRAM check stays).
+NewUpd:     jsr EnemyUpkeep
+            ; a castle loop sends the parser (and the screen) four pages back:
+            ; follow it at once, before drawing anything else
+            lda CurrentPageLoc
+            sta tPage
+            lda CurrentColumnPos
+            sta tCol
+            jsr PairOfTarget    ; (mid-set it can be one pair behind Fpair)
+            clc
+            adc #2
+            cmp Fpair
+            bcs @same
+            sbc #1              ; (carry clear: subtracts 2)
+            jsr Rebase
+@same:      lda AreaParserTaskNum
+            beq @idle
+            FAR AreaParserTaskHandler   ; a set of the parser's in progress
+            rts
+@idle:      lda MapStep
+            beq @decide
+            jmp MapStepRun      ; a pair from the copy in progress
+@decide:    lda NoBack
+            jne @plain
+            ; tLp = pair at the screen's left edge. Pairs count mod 256 and
+            ; are compared as signed differences: after a castle loop the
+            ; game's own page numbers for the screen go below zero.
+            lda ScreenLeft_X_Pos
+            lsr a
+            lsr a
+            lsr a
+            lsr a
+            lsr a
+            sta FTmp
+            lda ScreenLeft_PageLoc
+            asl a
+            asl a
+            asl a
+            ora FTmp
+            sta tLp
+            clc
+            adc #12
+            sta tWant
+            lda WinHi           ; WinHi < tLp+12: a pair to draw on the right
+            sec
+            sbc tWant
+            bvc @s1
+            eor #$80
+@s1:        bpl @back
+            lda WinHi
+            cmp Fpair
+            beq @parse
+            jsr StartPair       ; forward over pairs seen before
+            inc WinHi
+            lda WinHi
+            sec
+            sbc WinLo
+            cmp #17
+            bcc @r
+            inc WinLo
+@r:         rts
+@parse:     lda #0              ; a new pair: the game's parser
+            sta VRAM_Buffer2_Offset
+            lda ScreenLeft_X_Pos    ; (kept for the 30-page fallback)
+            and #$1f
+            sta ScrollThirtyTwo
+            FAR AreaParserTaskHandler
+            rts
+@back:      lda tLp             ; tWant = max(tLp-4, BackPair)
+            sec
+            sbc #4
+            sta tWant
+            sec
+            sbc BackPair
+            bvc @s2
+            eor #$80
+@s2:        bpl @b2
+            lda BackPair
+            sta tWant
+@b2:        lda tWant           ; WinLo > tWant: a pair to draw on the left
+            sec
+            sbc WinLo
+            bvc @s3
+            eor #$80
+@s3:        bpl @r
+            dec WinLo
+            lda WinLo
+            jsr StartPair
+            lda WinHi
+            sec
+            sbc WinLo
+            cmp #17
+            bcc @r
+            dec WinHi
+            rts
+; areas past 30 pages: the original rule (a new set every 32 pixels)
+@plain:     lda ScrollThirtyTwo
+            cmp #$20
+            bmi @r
+            sbc #$20
+            sta ScrollThirtyTwo
+            jmp @parse
+
+; ------------------------------------------------------------ the camera
+; In place of ScrollHandler.
+NewScroll:  lda Player_X_Scroll
+            clc
+            adc Platform_X_Scroll
+            sta Player_X_Scroll
+            lda #0
+            sta ScrollDir
+            lda ScrollLock
+            bne @none
+            lda SideCollisionTimer
+            bne @none
+            lda Player_X_Scroll
+            beq @none
+            bmi @left
+            ; right: as the original
+            lda Player_Pos_ForScroll
+            cmp #$50
+            bcc @none
+            ldy Player_X_Scroll
+            cpy #2
+            bcc @r1
+            dey
+@r1:        lda Player_Pos_ForScroll
+            cmp #$70
+            jcc ScrollRight
+            ldy Player_X_Scroll
+            jmp ScrollRight
+@none:      lda #0
+            sta ScrollAmount
+            jmp KeepOnScreen
+@left:      lda NoBack
+            bne @none
+            lda Player_Pos_ForScroll
+            cmp #$70
+            bcs @none
+            lda Player_X_Scroll
+            eor #$ff
+            clc
+            adc #1
+            tay
+            cpy #2
+            bcc @l1
+            dey
+@l1:        lda Player_Pos_ForScroll
+            cmp #$60
+            bcs @l2
+            lda Player_X_Scroll
+            eor #$ff
+            clc
+            adc #1
+            tay
+@l2:        ; no further left than BackPair
+            sty FTmp
+            lda BackPair
+            and #7
+            asl a
+            asl a
+            asl a
+            asl a
+            asl a
+            sta tMap            ; BackPair in pixels: page tMap+1, x tMap
+            lda BackPair
+            lsr a
+            lsr a
+            lsr a
+            sta tMap+1
+            lda ScreenLeft_PageLoc
+            cmp #$e0            ; page below zero (castle loop): no room
+            bcs @noroom
+            lda ScreenLeft_X_Pos
+            sec
+            sbc tMap
+            tax                 ; room, low byte
+            lda ScreenLeft_PageLoc
+            sbc tMap+1
+            bcc @none           ; (already left of it)
+            bne @room           ; a page or more of room
+            cpx FTmp
+            bcs @room
+            stx FTmp            ; less room than the step
+@room:      ldy FTmp
+            bne @go
+@noroom:    jmp @none
+@go:
+            ; scroll left by Y
+            sty FTmp
+            lda ScreenLeft_X_Pos
+            sec
+            sbc FTmp
+            sta ScreenLeft_X_Pos
+            sta HorizontalScroll
+            lda ScreenLeft_PageLoc
+            sbc #0
+            sta ScreenLeft_PageLoc
+            lda #0              ; the game reads it as a step to the right
+            sta ScrollAmount
+            lda #$ff
+            sta ScrollDir
+            jmp ScrollCommon
+
+ScrollRight:
+            tya
+            sta ScrollAmount
+            clc
+            adc ScrollThirtyTwo
+            sta ScrollThirtyTwo
+            tya
+            clc
+            adc ScreenLeft_X_Pos
+            sta ScreenLeft_X_Pos
+            sta HorizontalScroll
+            lda ScreenLeft_PageLoc
+            adc #0
+            sta ScreenLeft_PageLoc
+            lda #1
+            sta ScrollDir
+ScrollCommon:
+            lda ScreenLeft_PageLoc
+            and #1
+            sta TempA
+            lda Mirror_PPU_CTRL
+            and #%11111110
+            ora TempA
+            sta Mirror_PPU_CTRL
+            lda ScreenLeft_X_Pos        ; GetScreenPosition
+            clc
+            adc #$ff
+            sta ScreenRight_X_Pos
+            lda ScreenLeft_PageLoc
+            adc #0
+            sta ScreenRight_PageLoc
+            lda #8
+            sta ScrollIntervalTimer
+
+; the player stays inside the screen (as the end of the original)
+KeepOnScreen:
+            ldx #0
+            jsr GetXOffscreenBits
+            sta TempA
+            ldy #0
+            asl a
+            bcs @keep
+            iny
+            lda TempA
+            and #%00100000
+            beq @plat
+@keep:      lda ScreenLeft_X_Pos,y
+            sec
+            sbc EdgeSub,y
+            sta Player_X_Position
+            lda ScreenLeft_PageLoc,y
+            sbc #0
+            sta Player_PageLoc
+            lda Left_Right_Buttons
+            cmp EdgeButton,y
+            bne @plat
+            lda #0
+            sta Player_X_Speed
+@plat:      lda #0
+            sta Platform_X_Scroll
+            rts
+
+EdgeSub:    .byte $00, $10
+EdgeButton: .byte $01, $02
+
+; ------------------------------------------------------------ enemies
+; X = enemy slot just set up from enemy record EnemyDataOffset
+SpawnRec:   cpx #5
+            bcs @x
+            ldy SlotRec,x       ; an enemy still marked here was defeated
+            cpy #$ff
+            beq @new
+            lda RecState,y
+            cmp #ST_ACTIVE
+            bne @new
+            lda #ST_DEAD
+            sta RecState,y
+@new:       ldy EnemyDataOffset
+            lda #ST_ACTIVE
+            sta RecState,y
+            lda EnemyObjectPageLoc
+            sta RecPage,y
+            jsr ReadED          ; column, as placed in the level
+            and #$f0
+            sta RecX,y
+            tya
+            sta SlotRec,x
+            lda Enemy_ID,x
+            sta SlotID,x
+@x:         rts
+
+; X = enemy slot OffscreenBoundsCheck is about to erase. Carry set: keep it.
+TooFarRec:  stx tFree
+            lda Enemy_ID,x
+            cmp #$32            ; jumpspring and flagpole flag stay put
+            beq @keep
+            cmp #$30
+            beq @keep
+            cpx #5
+            bcs @erase
+            ldy SlotRec,x
+            cpy #$ff
+            beq @erase
+            lda #$ff
+            sta SlotRec,x
+            lda RecState,y
+            cmp #ST_ACTIVE
+            bne @erase
+            iny                 ; kind of enemy, from the level data
+            jsr ReadED
+            dey
+            and #$3f
+            tax
+            lda Comeback,x
+            and #1
+            beq @dead
+            lda #ST_DORMANT
+            sta RecState,y
+            ldx DormCount
+            cpx #DORMMAX
+            bcs @erase
+            tya
+            sta DormList,x
+            inc DormCount
+@erase:     ldx tFree
+            clc
+            rts
+@dead:      lda #ST_DEAD
+            sta RecState,y
+            jmp @erase
+@keep:      sec
+            rts
+
+; once a frame: notice defeated enemies, bring back ones the camera returns to
+EnemyUpkeep:
+            ldx #4
+@scan:      ldy SlotRec,x
+            cpy #$ff
+            beq @next
+            lda Enemy_Flag,x
+            beq @gone
+            lda Enemy_ID,x
+            cmp SlotID,x
+            beq @next
+@gone:      lda RecState,y
+            cmp #ST_ACTIVE
+            bne @clr
+            lda #ST_DEAD
+            sta RecState,y
+@clr:       lda #$ff
+            sta SlotRec,x
+@next:      dex
+            bpl @scan
+            lda NoBack
+            jne @out
+            lda DormCount
+            beq @out
+            lda ScrollDir
+            beq @out
+            bmi @leftWin
+            ; right side: ScreenRight+1 .. +48
+            lda ScreenRight_X_Pos
+            clc
+            adc #1
+            sta WinLeft
+            lda ScreenRight_PageLoc
+            adc #0
+            sta WinLeft+1
+            lda ScreenRight_X_Pos
+            clc
+            adc #48
+            sta WinRight
+            lda ScreenRight_PageLoc
+            adc #0
+            sta WinRight+1
+            jmp @find
+@leftWin:   lda ScreenLeft_X_Pos      ; ScreenLeft-48 .. -1
+            sec
+            sbc #48
+            sta WinLeft
+            lda ScreenLeft_PageLoc
+            sbc #0
+            sta WinLeft+1
+            lda ScreenLeft_X_Pos
+            sec
+            sbc #1
+            sta WinRight
+            lda ScreenLeft_PageLoc
+            sbc #0
+            sta WinRight+1
+@find:      ldx DormCount
+@each:      dex
+            bmi @out
+            ldy DormList,x
+            lda RecX,y          ; record >= WinLeft ?
+            cmp WinLeft
+            lda RecPage,y
+            sbc WinLeft+1
+            bcc @each
+            lda WinRight        ; WinRight >= record ?
+            cmp RecX,y
+            lda WinRight+1
+            sbc RecPage,y
+            bcc @each
+            ; one comes back this frame, if an enemy slot is free
+            stx tFree           ; its place in the list
+            ldx #4
+@slot:      lda Enemy_Flag,x
+            beq @got
+            dex
+            bpl @slot
+@out:       rts
+@got:       sty tRec
+            ldy tFree           ; take it off the list
+            dec DormCount
+            lda DormCount
+            tay
+            lda DormList,y
+            ldy tFree
+            sta DormList,y
+            jmp Respawn
+
+; bring back enemy record tRec into free slot X
+Respawn:    lda EnemyDataOffset
+            sta SaveEDO
+            lda EnemyObjectPageLoc
+            sta SaveEPL
+            lda EnemyObjectPageSel
+            sta SaveEPS
+            lda ScreenRight_X_Pos
+            sta SaveSRX
+            lda ScreenRight_PageLoc
+            sta SaveSRP
+            lda ObjectOffset
+            sta SaveOO
+            ldy tRec
+            sty EnemyDataOffset
+            lda #0
+            sta RecState,y
+            lda RecPage,y
+            sta EnemyObjectPageLoc
+            lda #1
+            sta EnemyObjectPageSel
+            lda RecX,y          ; the parser places enemies that are between
+            sec                 ; the right edge and 48 pixels past it:
+            sbc #$10            ; pretend the right edge is just before this one
+            sta ScreenRight_X_Pos
+            lda RecPage,y
+            sbc #0
+            sta ScreenRight_PageLoc
+            stx ObjectOffset
+            stx tFree
+            FAR ProcessEnemyRecord
+            lda SaveEDO
+            sta EnemyDataOffset
+            lda SaveEPL
+            sta EnemyObjectPageLoc
+            lda SaveEPS
+            sta EnemyObjectPageSel
+            lda SaveSRX
+            sta ScreenRight_X_Pos
+            lda SaveSRP
+            sta ScreenRight_PageLoc
+            lda SaveOO
+            sta ObjectOffset
+            ; walkers that come back on the left walk toward the player
+            lda ScrollDir
+            bpl @done
+            ldx #4
+@face:      lda SlotRec,x
+            cmp tRec
+            bne @nf
+            lda Enemy_ID,x
+            tay
+            lda Comeback,y
+            and #2
+            beq @nf
+            lda Enemy_X_Speed,x
+            bpl @nf
+            eor #$ff
+            clc
+            adc #1
+            sta Enemy_X_Speed,x
+            lda #1
+            sta Enemy_MovingDir,x
+@nf:        dex
+            bpl @face
+@done:      rts
+
+.segment "RODATA"
+; per enemy kind: bit 0 comes back after leaving the screen, bit 1 walks
+Comeback:
+            .byte 3,0,3,3,0,1,3,1, 0,0,1,1,1,1,1,1     ; $00-$0F
+            .byte 1,1,1,0,0,0,0,0, 0,0,0,1,1,1,1,1     ; $10-$1F
+            .byte 0,0,0,0,1,1,1,1, 1,1,1,1,1,1,0,0     ; $20-$2F
+            .byte 0,0,0,0,0,0,0,1, 1,1,1,1,1,1,1,0     ; $30-$3F
+            .res 192, 0
+
+; start of each page's 208 bytes in the copy
+PageLo:
+.repeat MAXPAGES, i
+            .byte <(MapBase + i * 208)
+.endrepeat
+PageHi:
+.repeat MAXPAGES, i
+            .byte >(MapBase + i * 208)
+.endrepeat
