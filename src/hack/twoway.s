@@ -107,7 +107,7 @@ LEVEL_BANK = 3          ; where all the levels are kept (tools/build.py)
 ST_ACTIVE  = 1
 ST_DORMANT = 2
 ST_DEAD    = 3
-DORMMAX    = 24
+DORMMAX    = 64
 
 .segment "WRAMVARS"
 FarVec:     .res 2
@@ -320,10 +320,72 @@ AreaInitHook:
             lda #0
             sta BackPair
 @noPre:     jsr ResetEnemyRecords
-            lda #0
+            lda NoBack
+            bne @noEn
+            lda BackPair
+            bne @noEn
+            lda ScreenLeft_PageLoc
+            beq @noEn
+            jsr PreEnemies      ; and the enemies there wait to be met
+@noEn:      lda #0
             sta ScrollDir
             sta MapStep
             rts
+
+; Enemies on the pages before the start page: the game skips them. List them
+; as dormant so they come in from the left edge when you walk back.
+PreEnemies: lda #0
+            sta tPage
+            tay
+@loop:      lda WEnemy,y
+            cmp #$ff
+            beq @done
+            and #$0f
+            sta tCol            ; row
+            cmp #$0f            ; page skip
+            bne @np
+            lda WEnemy+1,y
+            and #$3f
+            sta tPage
+            iny
+            iny
+            jmp @loop
+@np:        lda WEnemy+1,y      ; bit 7: this one is on the next page
+            bpl @pg
+            inc tPage
+@pg:        lda tPage
+            cmp ScreenLeft_PageLoc
+            bcs @done           ; from here on the game places them itself
+            lda tCol
+            cmp #$0e            ; pipe destination: three bytes, no enemy
+            bne @en
+            iny
+            iny
+            iny
+            jmp @loop
+@en:        lda WEnemy+1,y
+            and #$3f
+            tax
+            lda Comeback,x
+            and #1
+            beq @next
+            ldx DormCount
+            cpx #DORMMAX
+            bcs @done
+            tya
+            sta DormList,x
+            inc DormCount
+            lda #ST_DORMANT
+            sta RecState,y
+            lda tPage
+            sta RecPage,y
+            lda WEnemy,y
+            and #$f0
+            sta RecX,y
+@next:      iny
+            iny
+            jmp @loop
+@done:      rts
 
 ; ------------------------------------------------------------ pages before the start
 ; When an area starts at a later page, the game never draws the pages before
@@ -965,10 +1027,13 @@ NewScroll:  lda Player_X_Scroll
 @none:      lda #0
             sta ScrollAmount
             jmp KeepOnScreen
-@left:      lda NoBack
+@left:      ; walking left the camera keeps Mario near x $80, so you see as
+            ; far ahead as when walking right: it starts to follow at $A0,
+            ; keeps pace below $90 and gains a pixel a frame below $80
+            lda NoBack
             bne @none
             lda Player_Pos_ForScroll
-            cmp #$70
+            cmp #$a0
             bcs @none
             lda Player_X_Scroll
             eor #$ff
@@ -979,13 +1044,17 @@ NewScroll:  lda Player_X_Scroll
             bcc @l1
             dey
 @l1:        lda Player_Pos_ForScroll
-            cmp #$60
+            cmp #$90
             bcs @l2
             lda Player_X_Scroll
             eor #$ff
             clc
             adc #1
             tay
+            lda Player_Pos_ForScroll
+            cmp #$80
+            bcs @l2
+            iny
 @l2:        ; no further left than BackPair
             sty FTmp
             lda BackPair

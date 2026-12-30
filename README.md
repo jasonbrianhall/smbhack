@@ -31,8 +31,8 @@ ROM has no free level space, so there you can only move things around.
 - In castles that loop, you can scroll back only to where the last loop started.
 - Scrolling back reaches at most 30 screens behind you.
 - After coming up from a pipe or restarting at the halfway point, you can
-  walk back to the start of the level, but the enemies before that point
-  don't appear.
+  walk back to the start of the level, and the enemies there come in from
+  the left edge (up to 64 of them).
 
 ## Also here
 - `nes2cpp/`: fix for `make asm` on this ROM (duplicate @skip labels), for git am.
