@@ -30,6 +30,8 @@ ROM has no free level space, so there you can only move things around.
 ## Limits
 - In castles that loop, you can scroll back only to where the last loop started.
 - Scrolling back reaches at most 30 screens behind you.
+- Piranha plants, springboards and vines come back too. An enemy waits for a free
+  slot: the game can only have five at a time.
 - After coming up from a pipe or restarting at the halfway point, you can
   walk back to the start of the level, and the enemies there come in from
   the left edge (up to 64 of them).

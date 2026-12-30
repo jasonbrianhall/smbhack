@@ -78,6 +78,8 @@ def hooks(L):
         (0xAF76, bytes.fromhex('AD1F07'), b'\x4C' + w(L['T_Upd'])),
         # ScrollHandler -> camera that also scrolls left
         (0xAF93, bytes.fromhex('ADFF06'), b'\x4C' + w(L['T_Scroll'])),
+        # VineObjectHandler: jsr EraseEnemyObject -> remember the vine
+        (0xB98D, bytes.fromhex('2098C9'), b'\x20' + w(L['T_Vine'])),
         # ProcessEnemyData: jsr InitEnemyObject -> also note which record it was
         (0xC20E, bytes.fromhex('2026C2'), b'\x20' + w(L['T_Spawn'])),
         # enemy groups: jsr (init) -> also note the record

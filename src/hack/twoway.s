@@ -22,31 +22,45 @@
 ;   game's level parser, as they always did.
 ; - Enemies placed in the level data remember whether they left the screen
 ;   or were defeated. Those that left come back when the camera returns to
-;   where they were placed; defeated ones stay gone.
+;   where they were placed; defeated ones stay gone. Piranha plants come from
+;   the pipes and not from the enemy data, so they have a list of their own.
+;   Springboards and the flags at the end, which the game also makes while
+;   it draws the level, use the same list.
+; - A vine that leaves the screen is put back when it comes into view again.
 
 .setcpu "6502"
 .macpack longbranch
-.export T_Core, T_Upd, T_Scroll, T_AreaInit, T_Spawn, T_Group, T_TooFar, Init
+.export T_Core, T_Upd, T_Scroll, T_AreaInit, T_Spawn, T_Group, T_TooFar, T_Vine, Init
 .import __WRAMCODE_LOAD__, __WRAMCODE_RUN__
 
 ; ------------------------------------------------------------ game RAM
 ; (names as in the well-known SMB1 disassembly)
 TempA               = $00
 ObjectOffset        = $08
+FrameCounter        = $09
 Left_Right_Buttons  = $0C
 Enemy_Flag          = $0F       ; ,x  x = 0-5
 Enemy_ID            = $16
 Enemy_MovingDir     = $46
+Enemy_State         = $1E
 Player_X_Speed      = $57
 Enemy_X_Speed       = $58
 Player_PageLoc      = $6D
 Enemy_PageLoc       = $6E
 Player_X_Position   = $86
 Enemy_X_Position    = $87
+Enemy_Y_HighPos     = $B6
+Enemy_Y_Position    = $CF
 AreaData            = $E7       ; pointer (past the 2-byte header)
 EnemyData           = $E9       ; pointer
 VRAM_Buffer2_Offset = $0340
+VineFlagOffset      = $0398     ; vine pieces: 0 none, 1, 2 (top and bottom half)
+VineHeight          = $0399
+VineObjOffset       = $039A     ; ,y  their enemy slots (the first is always 5)
+VineStart_Y_Position = $039D
 Platform_X_Scroll   = $03A1
+PiranhaPlantDownYPos = $0434
+Jumpspring_FixedYPos = $58      ; ,x
 BlockBufferColumnPos = $06A0
 MetatileBuffer      = $06A1     ; 13 bytes
 Player_X_Scroll     = $06FF
@@ -82,6 +96,7 @@ BlockBuffLowBounds  = $9504
 ProcessEnemyRecord  = $C144     ; ProcessEnemyData past the frenzy check
 InitEnemyObject     = $C226     ; Enemy_State = 0, then the init routine
 InitGroupMember     = $C26C
+InitPiranhaPlant    = $C787
 EraseEnemyObject    = $C998
 GetXOffscreenBits   = $F1F6
 GetAreaDataAddrs    = $9C22
@@ -100,6 +115,11 @@ RecPage   = $6300       ; page and column of each enemy record
 RecX      = $6400
 MapBase   = $6500       ; 30 pages x 208 bytes = $1860, ends at $7D60
 MAXPAGES  = 30
+PlantPage = $7D60       ; piranha plants (and springboards and flags) that
+PlantX    = $7D80       ; left the screen: where they were, and which kind
+PlantY    = $7DA0
+PlantID   = $7DC0
+MAXPLANTS = 32
 WArea     = $7E00       ; this area's data (the game reads it here)
 WEnemy    = $7F00       ; and its enemy data
 LEVEL_BANK = 3          ; where all the levels are kept (tools/build.py)
@@ -108,6 +128,13 @@ ST_ACTIVE  = 1
 ST_DORMANT = 2
 ST_DEAD    = 3
 DORMMAX    = 64
+ID_PIRANHA = $0D
+ID_VINE    = $2F
+ID_FLAG    = $30        ; flagpole's flag: always in slot 5
+ID_STAR    = $31        ; castle's flag
+ID_SPRING  = $32
+MT_HIDDEN  = $08        ; the block the game hides under a vine you came in by
+MT_MARK    = $3F        ; and how the copy notes it ($08 there is scenery)
 
 .segment "WRAMVARS"
 FarVec:     .res 2
@@ -147,6 +174,13 @@ SaveTN:     .res 1
 WinLeft:    .res 2      ; respawn window, page:x
 WinRight:   .res 2
 FTmp:       .res 1
+PlantCount: .res 1
+VineCnt:    .res 1      ; a vine that left the screen: its VineFlagOffset (0: none)
+VineHgt:    .res 1
+VineStart:  .res 1
+VineY:      .res 1
+VinePage:   .res 1
+VineX:      .res 1
 
 ; zero page we borrow (the game's own scratch bytes)
 ZP_MAP = $04            ; pointer into the copy
@@ -252,6 +286,11 @@ T_TooFar:   jsr SwapIn          ; OffscreenBoundsCheck erases an enemy
             jmp EraseEnemyObject
 @keep:      rts
 
+T_Vine:     jsr SwapIn          ; VineObjectHandler erases a vine off screen
+            jsr VineGone        ; (keeps X and Y)
+            jsr SwapOut
+            jmp EraseEnemyObject
+
 .macro FAR addr
             lda #<addr
             sta FarVec
@@ -294,6 +333,9 @@ MMC3Regs:   .byte 0, 2, 4, 5, 6, 7, 0
 
 ; ------------------------------------------------------------ area start
 AreaInitHook:
+            lda #0
+            sta PlantCount
+            sta VineCnt
             lda ScreenLeft_PageLoc
             cmp #MAXPAGES
             lda #0
@@ -457,6 +499,7 @@ PreBuild:   ldx #0
             lda CurrentColumnPos
             sta tCol
             FAR AreaParserCore
+            jsr PrePlants
             jsr MapPointer
             ldx #0
             ldy #0
@@ -512,6 +555,18 @@ PreBuild:   ldx #0
             sta $06D6
             lda SaveOdd+3
             sta $010D
+            rts
+
+; plants in the pipes the parser just made: into the list, out of the slots
+PrePlants:  ldx #4
+@s:         lda Enemy_Flag,x
+            beq @n
+            jsr IsPlant
+            bne @n
+            jsr StashPlant
+            jsr EraseEnemyObject
+@n:         dex
+            bpl @s
             rts
 
 ResetEnemyRecords:
@@ -675,6 +730,8 @@ Rebase:     sta FTmp
 @n:         ldx tSlot
             dex
             bpl @sl
+            lda #0              ; the parser makes the pipes' plants again
+            sta PlantCount
             jmp ResetEnemyRecords
 
 ; ------------------------------------------------------------ copy <-> block buffer
@@ -739,7 +796,10 @@ EvictSlot:  ldx tSlot
             cmp (ZP_BB),y
             beq @same
             lda (ZP_BB),y
-            sta (ZP_MAP),y
+            cmp #MT_HIDDEN
+            bne @put
+            lda #MT_MARK
+@put:       sta (ZP_MAP),y
 @same:      tya
             clc
             adc #16
@@ -875,9 +935,15 @@ PrepColumn: lda tPage
             ldx #0
             ldy #0
 @row:       lda (ZP_MAP),y
+            cmp #MT_MARK
+            bne @plain
+            lda #0              ; the hidden block: there, but not drawn
             sta MetatileBuffer,x
+            lda #MT_HIDDEN
+            bne @bb
+@plain:     sta MetatileBuffer,x
             jsr Filter
-            sta (ZP_BB),y
+@bb:        sta (ZP_BB),y
             tya
             clc
             adc #16
@@ -895,6 +961,13 @@ PrepColumn: lda tPage
 ; ------------------------------------------------------------ once a frame
 ; In place of UpdScrollVar's column-set logic (its VRAM check stays).
 NewUpd:     jsr EnemyUpkeep
+            lda FrameCounter    ; these two take turns, to save time
+            lsr a
+            bcs @odd
+            jsr VineUpkeep
+            jmp @up
+@odd:       jsr PlantUpkeep
+@up:
             ; a castle loop sends the parser (and the screen) four pages back:
             ; follow it at once, before drawing anything else
             lda CurrentPageLoc
@@ -1192,15 +1265,13 @@ SpawnRec:   cpx #5
 ; X = enemy slot OffscreenBoundsCheck is about to erase. Carry set: keep it.
 TooFarRec:  stx tFree
             lda Enemy_ID,x
-            cmp #$32            ; jumpspring and flagpole flag stay put
-            beq @keep
-            cmp #$30
+            cmp #ID_FLAG        ; the flagpole's flag stays put
             beq @keep
             cpx #5
             bcs @erase
             ldy SlotRec,x
             cpy #$ff
-            beq @erase
+            beq @plant
             lda #$ff
             sta SlotRec,x
             lda RecState,y
@@ -1227,6 +1298,10 @@ TooFarRec:  stx tFree
             rts
 @dead:      lda #ST_DEAD
             sta RecState,y
+            jmp @erase
+@plant:     jsr IsPlant         ; not from the enemy data: a pipe's plant?
+            bne @erase
+            jsr StashPlant
             jmp @erase
 @keep:      sec
             rts
@@ -1386,6 +1461,210 @@ Respawn:    lda EnemyDataOffset
 @nf:        dex
             bpl @face
 @done:      rts
+
+; ------------------------------------------------------------ piranha plants
+; (and springboards and flags: what the game makes along with the level)
+; Z set if slot X has something this list is for
+IsPlant:    lda Enemy_ID,x
+            cmp #ID_PIRANHA
+            beq @x
+            cmp #ID_FLAG
+            beq @x
+            cmp #ID_STAR
+            beq @x
+            cmp #ID_SPRING
+@x:         rts
+
+; X = enemy slot of a plant: remember its pipe, unless it's been defeated
+; (keeps X; carry set if the list is full)
+StashPlant: lda Enemy_State,x
+            bne @ok
+            ldy PlantCount
+            cpy #MAXPLANTS
+            bcs @x
+            lda Enemy_PageLoc,x
+            sta PlantPage,y
+            lda Enemy_X_Position,x
+            sta PlantX,y
+            lda Enemy_ID,x
+            sta PlantID,y
+            cmp #ID_PIRANHA     ; (plants and springs move: keep the rest place)
+            bne @np
+            lda PiranhaPlantDownYPos,x
+            jmp @y
+@np:        cmp #ID_SPRING
+            bne @ns
+            lda Jumpspring_FixedYPos,x
+            jmp @y
+@ns:        lda Enemy_Y_Position,x
+@y:         sta PlantY,y
+            inc PlantCount
+@ok:        clc
+@x:         rts
+
+; every other frame: plants a screen or more past the right edge give up their
+; slot (the game only drops them on the left), and one whose pipe is in view
+; again comes back, hidden in the pipe as when the game first makes it
+PlantUpkeep:
+            lda NoBack
+            bne @out
+            ldx #5
+@far:       lda Enemy_Flag,x
+            beq @nf
+            jsr IsPlant
+            bne @nf
+            lda Enemy_X_Position,x
+            cmp ScreenRight_X_Pos
+            lda Enemy_PageLoc,x
+            sbc ScreenRight_PageLoc
+            beq @nf
+            bmi @nf
+            jsr StashPlant
+            bcs @nf
+            jsr EraseEnemyObject
+@nf:        dex
+            bpl @far
+            lda ScreenLeft_X_Pos    ; the game drops plants 16 pixels left of
+            sec                     ; the screen: bring them back from 14
+            sbc #14
+            sta WinLeft
+            lda ScreenLeft_PageLoc
+            sbc #0
+            sta WinLeft+1
+            ldy PlantCount
+@each:      dey
+            bmi @out
+            lda PlantX,y
+            sec
+            sbc WinLeft
+            sta FTmp
+            lda PlantPage,y
+            sbc WinLeft+1
+            beq @in
+            cmp #1              ; up to 48 pixels past the right edge
+            bne @each
+            lda FTmp
+            cmp #62
+            bcs @each
+@in:        ldx #5
+            lda PlantID,y
+            cmp #ID_FLAG
+            beq @slot5
+            dex
+@slot:      lda Enemy_Flag,x
+            beq @got
+            dex
+            bpl @slot
+@out:       rts
+@slot5:     lda Enemy_Flag,x
+            bne @each           ; (taken by a power-up for now)
+@got:       lda PlantPage,y
+            sta Enemy_PageLoc,x
+            lda PlantX,y
+            sta Enemy_X_Position,x
+            lda PlantY,y
+            sta Enemy_Y_Position,x
+            lda #0
+            sta Enemy_State,x
+            lda #1
+            sta Enemy_Y_HighPos,x
+            sta Enemy_Flag,x
+            lda PlantID,y
+            sta Enemy_ID,x
+            cpx #5
+            bcs @s5
+            lda #$ff
+            sta SlotRec,x
+@s5:
+            stx tFree
+            dec PlantCount      ; the last in the list takes its place
+            ldx PlantCount
+            lda PlantPage,x
+            sta PlantPage,y
+            lda PlantX,x
+            sta PlantX,y
+            lda PlantY,x
+            sta PlantY,y
+            lda PlantID,x
+            sta PlantID,y
+            ldx tFree
+            lda Enemy_ID,x
+            cmp #ID_PIRANHA
+            bne @np
+            jmp InitPiranhaPlant
+@np:        cmp #ID_SPRING
+            bne @nx
+            lda Enemy_Y_Position,x
+            sta Jumpspring_FixedYPos,x
+@nx:        rts
+
+; ------------------------------------------------------------ vines
+; X = slot of a vine piece about to be erased because the vine left the
+; screen. Slot 5 has the vine's position. (keeps X and Y)
+VineGone:   cpx #5
+            bne @x
+            lda VineFlagOffset
+            sta VineCnt
+            lda VineHeight
+            sta VineHgt
+            lda VineStart_Y_Position
+            sta VineStart
+            lda Enemy_Y_Position+5
+            sta VineY
+            lda Enemy_PageLoc+5
+            sta VinePage
+            lda Enemy_X_Position+5
+            sta VineX
+@x:         rts
+
+; every other frame: put it back when its place is on the screen again
+VineUpkeep: lda VineCnt
+            beq @x
+            lda VineFlagOffset  ; (another vine, or a power-up in slot 5: wait)
+            ora Enemy_Flag+5
+            bne @x
+            lda VineX
+            sec
+            sbc ScreenLeft_X_Pos
+            lda VinePage
+            sbc ScreenLeft_PageLoc
+            bne @x
+            lda VineCnt
+            cmp #2
+            bcc @one
+            ldx #4              ; the bottom half needs a slot too
+@slot:      lda Enemy_Flag,x
+            beq @two
+            dex
+            bpl @slot
+            rts                 ; (none free yet)
+@two:       jsr @piece
+            stx VineObjOffset+1
+@one:       ldx #5
+            jsr @piece
+            stx VineObjOffset
+            lda VineY
+            sta Enemy_Y_Position+5
+            lda VineStart
+            sta VineStart_Y_Position
+            lda VineHgt
+            sta VineHeight
+            lda VineCnt
+            sta VineFlagOffset
+            lda #0
+            sta VineCnt
+@x:         rts
+@piece:     lda #ID_VINE
+            sta Enemy_ID,x
+            lda #1
+            sta Enemy_Flag,x
+            lda #0
+            sta Enemy_State,x
+            lda VinePage
+            sta Enemy_PageLoc,x
+            lda VineX
+            sta Enemy_X_Position,x
+            rts
 
 .segment "RODATA"
 ; per enemy kind: bit 0 comes back after leaving the screen, bit 1 walks
