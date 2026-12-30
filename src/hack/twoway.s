@@ -77,6 +77,7 @@ RenderAreaGraphics  = $88AE
 RenderAttributeTables = $896A
 AreaParserTaskHandler = $92B0
 AreaParserCore      = $93FC
+IncrementColumnPos  = $92DB
 BlockBuffLowBounds  = $9504
 ProcessEnemyRecord  = $C144     ; ProcessEnemyData past the frenzy check
 InitEnemyObject     = $C226     ; Enemy_State = 0, then the init routine
@@ -311,10 +312,144 @@ AreaInitHook:
 @slots:     sta SlotPage,x
             dex
             bpl @slots
-            jsr ResetEnemyRecords
+            lda NoBack
+            bne @noPre
+            lda ScreenLeft_PageLoc
+            beq @noPre
+            jsr PreBuild        ; came in past page 0 (pipe exit, halfway point)
+            lda #0
+            sta BackPair
+@noPre:     jsr ResetEnemyRecords
             lda #0
             sta ScrollDir
             sta MapStep
+            rts
+
+; ------------------------------------------------------------ pages before the start
+; When an area starts at a later page, the game never draws the pages before
+; it. Run the level parser over them now, into the copy only, then put back
+; everything the parser touched so the game goes on as if nothing happened.
+; The enemy record tables are free here (ResetEnemyRecords comes after), so
+; they hold the saved bytes.
+SaveZP   = $6300        ; $0000-$00FF
+Save07   = $6400        ; $0700-$077F
+Save03   = $6480        ; $0300-$032D (VRAM buffer: warp zone text)
+Save04   = $64B0        ; $046A-$047C
+Save06   = $64C8        ; $06A0-$06AE
+SaveOdd  = $64D8        ; $06BC $06CD $06D6 $010D
+
+PreBuild:   ldx #0
+@z:         lda $00,x
+            sta SaveZP,x
+            inx
+            bne @z
+            ldx #$7f
+@s7:        lda $0700,x
+            sta Save07,x
+            dex
+            bpl @s7
+            ldx #$2d
+@s3:        lda $0300,x
+            sta Save03,x
+            dex
+            bpl @s3
+            ldx #$12
+@s4:        lda $046A,x
+            sta Save04,x
+            dex
+            bpl @s4
+            ldx #$0e
+@s6:        lda $06A0,x
+            sta Save06,x
+            dex
+            bpl @s6
+            lda $06BC
+            sta SaveOdd
+            lda $06CD
+            sta SaveOdd+1
+            lda $06D6
+            sta SaveOdd+2
+            lda $010D
+            sta SaveOdd+3
+            ; the parser from the start of the area
+            lda #0
+            sta CurrentPageLoc
+            sta CurrentColumnPos
+            sta BlockBufferColumnPos
+            ldx #$0a
+@c:         sta $0728,x         ; backloading off, offsets and buffers clear
+            dex
+            bpl @c
+            ldx #4
+@c2:        sta $0734,x         ; staircase, ledge state
+            dex
+            bpl @c2
+            lda #$ff
+            sta $0730
+            sta $0731
+            sta $0732
+@col:       lda CurrentPageLoc
+            cmp Save07+$1A      ; the page the game starts on
+            beq @done
+            sta tPage
+            lda CurrentColumnPos
+            sta tCol
+            FAR AreaParserCore
+            jsr MapPointer
+            ldx #0
+            ldy #0
+@st:        lda MetatileBuffer,x
+            sta (ZP_MAP),y
+            tya
+            clc
+            adc #16
+            tay
+            inx
+            cpx #13
+            bne @st
+            jsr IncrementColumnPos
+            jmp @col
+@done:      ; the block buffer held only these columns: clear it
+            lda #0
+            tax
+@bb:        sta $0500,x
+            sta $05A0,x
+            inx
+            bne @bb
+            ; put everything back
+            ldx #0
+@rz:        lda SaveZP,x
+            sta $00,x
+            inx
+            bne @rz
+            ldx #$7f
+@r7:        lda Save07,x
+            sta $0700,x
+            dex
+            bpl @r7
+            ldx #$2d
+@r3:        lda Save03,x
+            sta $0300,x
+            dex
+            bpl @r3
+            ldx #$12
+@r4:        lda Save04,x
+            sta $046A,x
+            dex
+            bpl @r4
+            ldx #$0e
+@r6:        lda Save06,x
+            sta $06A0,x
+            dex
+            bpl @r6
+            lda SaveOdd
+            sta $06BC
+            lda SaveOdd+1
+            sta $06CD
+            lda SaveOdd+2
+            sta $06D6
+            lda SaveOdd+3
+            sta $010D
             rts
 
 ResetEnemyRecords:
