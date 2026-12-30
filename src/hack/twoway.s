@@ -26,11 +26,14 @@
 ;   the pipes and not from the enemy data, so they have a list of their own.
 ;   Springboards and the flags at the end, which the game also makes while
 ;   it draws the level, use the same list.
+; - Optional rules, picked on the title screen with Left and Right: carry
+;   shells (as in SMB3), and points that go up to 1-ups with a star.
 ; - A vine that leaves the screen is put back when it comes into view again.
 
 .setcpu "6502"
 .macpack longbranch
 .export T_Core, T_Upd, T_Scroll, T_AreaInit, T_Spawn, T_Group, T_TooFar, T_Vine, Init
+.export T_Enemy, T_Kick, T_Star, T_Menu
 .import __WRAMCODE_LOAD__, __WRAMCODE_RUN__
 
 ; ------------------------------------------------------------ game RAM
@@ -38,6 +41,31 @@
 TempA               = $00
 ObjectOffset        = $08
 FrameCounter        = $09
+A_B_Buttons         = $0A
+GameEngineSubroutine = $0E
+Player_State        = $1D
+PlayerFacingDir     = $33       ; 1 right, 2 left
+Enemy_Y_Speed       = $A0
+Player_Y_HighPos    = $B5
+Player_Y_Position   = $CE
+Square1SoundQueue   = $FF
+FloateyNum_Control  = $0110
+ShellChainCounter   = $0125
+VRAM_Buffer1_Offset = $0300
+VRAM_Buffer1        = $0301
+Player_SprAttrib    = $03C4
+Enemy_SprAttrib     = $03C5
+Enemy_CollisionBits = $0491
+SavedJoypad1Bits    = $06FC
+SavedJoypad2Bits    = $06FD
+CrouchingFlag       = $0714
+TimerControl        = $0747
+PlayerSize          = $0754     ; 0 big, 1 small
+OperMode            = $0770
+VRAM_Buffer_AddrCtrl = $0773
+StarInvincibleTimer = $079F
+DemoTimer           = $07A2
+EnemyIntervalTimer  = $0796
 Left_Right_Buttons  = $0C
 Enemy_Flag          = $0F       ; ,x  x = 0-5
 Enemy_ID            = $16
@@ -99,6 +127,12 @@ InitGroupMember     = $C26C
 InitPiranhaPlant    = $C787
 EraseEnemyObject    = $C998
 GetXOffscreenBits   = $F1F6
+GetEnemyOffscreenBits = $F1AF
+RelativeEnemyPosition = $F152
+EnemyGfxHandler     = $E87D
+GetEnemyBoundBox    = $E243
+EnemiesCollision    = $DA33
+ShellOrBlockDefeat  = $D795
 GetAreaDataAddrs    = $9C22
 
 ; ------------------------------------------------------------ MMC3
@@ -128,6 +162,9 @@ ST_ACTIVE  = 1
 ST_DORMANT = 2
 ST_DEAD    = 3
 DORMMAX    = 64
+RULE_HOLD  = 1          ; bits of Rules
+RULE_STAR  = 2
+RULES_AT_START = 0      ; what the title screen starts with (0-3)
 ID_PIRANHA = $0D
 ID_VINE    = $2F
 ID_FLAG    = $30        ; flagpole's flag: always in slot 5
@@ -181,6 +218,12 @@ VineStart:  .res 1
 VineY:      .res 1
 VinePage:   .res 1
 VineX:      .res 1
+Rules:      .res 1      ; optional rules that are on
+MenuPrev:   .res 1      ; title screen: Left/Right as of the last frame
+MenuDraw:   .res 1      ; 1: the line with the rules has to be drawn
+HeldSlot:   .res 1      ; slot of the shell being carried ($FF none)
+HeldID:     .res 1
+StarChain:  .res 1      ; enemies hit with this star (stops at 8)
 
 ; zero page we borrow (the game's own scratch bytes)
 ZP_MAP = $04            ; pointer into the copy
@@ -291,6 +334,31 @@ T_Vine:     jsr SwapIn          ; VineObjectHandler erases a vine off screen
             jsr SwapOut
             jmp EraseEnemyObject
 
+T_Enemy:    cpx HeldSlot        ; RunNormalEnemies: is it the shell he carries?
+            beq @held
+            lda #0
+            sta Enemy_SprAttrib,x
+            rts
+@held:      jsr SwapIn
+            jsr HeldShell
+            jmp SkipRest
+
+T_Kick:     jsr SwapIn          ; the player touches a shell: kick or pick up
+            jsr KickHook
+SkipRest:   jsr SwapOut         ; carry set: the game's routine is done here
+            bcc @go
+            pla
+            pla
+@go:        rts
+
+T_Star:     jsr SwapIn          ; an enemy touched with the star on
+            jsr StarHit
+            jmp SwapOut
+
+T_Menu:     jsr SwapIn          ; GameMenuRoutine, each frame
+            jsr MenuHook
+            jmp SwapOut
+
 .macro FAR addr
             lda #<addr
             sta FarVec
@@ -325,6 +393,13 @@ Init:       lda #$0f            ; the two stores the hook replaced
             bne @copy
             lda #1
             sta NoBack          ; until an area starts
+            lda #RULES_AT_START
+            sta Rules
+            lda #0
+            sta MenuPrev
+            sta StarChain
+            lda #$ff
+            sta HeldSlot
             jmp T_Init
 
 MMC3Regs:   .byte 0, 2, 4, 5, 6, 7, 0
@@ -336,6 +411,10 @@ AreaInitHook:
             lda #0
             sta PlantCount
             sta VineCnt
+            lda #$ff
+            sta HeldSlot
+            lda #1
+            sta MenuDraw        ; (only the title screen looks at it)
             lda ScreenLeft_PageLoc
             cmp #MAXPAGES
             lda #0
@@ -961,6 +1040,7 @@ PrepColumn: lda tPage
 ; ------------------------------------------------------------ once a frame
 ; In place of UpdScrollVar's column-set logic (its VRAM check stays).
 NewUpd:     jsr EnemyUpkeep
+            jsr RuleUpkeep
             lda FrameCounter    ; these two take turns, to save time
             lsr a
             bcs @odd
@@ -1666,7 +1746,304 @@ VineUpkeep: lda VineCnt
             sta Enemy_X_Position,x
             rts
 
+; ------------------------------------------------------------ optional rules
+; Title screen: Left and Right go through the rules. Returns with Y and A as
+; the two instructions the hook replaced leave them.
+MenuHook:   lda DemoTimer
+            beq @draw           ; (the demo's playing)
+            lda SavedJoypad1Bits
+            ora SavedJoypad2Bits
+            and #3
+            cmp MenuPrev
+            sta MenuPrev
+            beq @draw
+            tay
+            lda Rules
+            dey
+            beq @right          ; 1: Right
+            dey
+            bne @draw           ; 2: Left
+            sec
+            sbc #1
+            jmp @set
+@right:     clc
+            adc #1
+@set:       and #3
+            sta Rules
+            lda #1
+            sta MenuDraw
+            lda #$18            ; hold off the demo, as Select does
+            sta DemoTimer
+@draw:      lda MenuDraw
+            beq @x
+            lda SavedJoypad1Bits    ; Select and B draw something themselves
+            ora SavedJoypad2Bits
+            and #$60
+            ora VRAM_Buffer1_Offset
+            ora VRAM_Buffer1
+            ora VRAM_Buffer_AddrCtrl
+            bne @x
+            ldx #RuleTextLen-1
+@head:      lda RuleText,x
+            sta VRAM_Buffer1,x
+            dex
+            bpl @head
+            lda Rules           ; x 12
+            asl a
+            adc Rules
+            asl a
+            asl a
+            tay
+            ldx #0
+@name:      lda RuleNames,y
+            sta VRAM_Buffer1+RuleTextLen,x
+            iny
+            inx
+            cpx #12
+            bne @name
+            lda #0
+            sta VRAM_Buffer1+RuleTextLen,x
+            sta MenuDraw
+            lda #RuleTextLen+12     ; (what the game adds goes after it)
+            sta VRAM_Buffer1_Offset
+@x:         ldy #0
+            lda SavedJoypad1Bits
+            rts
+
+; once a frame
+RuleUpkeep: lda StarInvincibleTimer
+            bne @held
+            sta StarChain       ; the next star starts over
+@held:      ldx HeldSlot
+            bmi @x
+            lda Enemy_Flag,x    ; the game took it away (castle loop)
+            beq @gone
+            lda Enemy_ID,x
+            cmp HeldID
+            beq @x
+@gone:      lda #$ff
+            sta HeldSlot
+@x:         rts
+
+; X = enemy hit with the star on
+StarHit:    jsr ShellOrBlockDefeat
+            lda Rules
+            and #RULE_STAR
+            beq @x
+            lda OperMode
+            cmp #1
+            bne @x
+            ldy StarChain
+            lda StarPoints,y    ; (over the points the game just gave)
+            sta FloateyNum_Control,x
+            cpy #8
+            bcs @x
+            inc StarChain
+@x:         rts
+
+; X = shell the player touches. Carry set: he picked it up.
+KickHook:   lda Rules
+            and #RULE_HOLD
+            beq @kick
+            lda OperMode
+            cmp #1
+            bne @kick
+            lda HeldSlot
+            bpl @kick           ; his hands are full
+            bit A_B_Buttons     ; B
+            bvc @kick
+            lda Enemy_ID,x      ; koopas and buzzy beetles
+            cmp #5
+            bcs @kick
+            stx HeldSlot
+            sta HeldID
+            lda Enemy_State,x   ; as if kicked: it takes out what it touches
+            ora #$80
+            sta Enemy_State,x
+            lda #0
+            sta ShellChainCounter,x
+            sta Enemy_X_Speed,x
+            sta Enemy_Y_Speed,x
+            sec
+            rts
+@kick:      lda #8              ; the two instructions the hook replaced
+            sta Square1SoundQueue
+            clc
+            rts
+
+; X = the carried shell, in place of the game's routine for it (carry set)
+HeldShell:  ldy GameEngineSubroutine
+            lda HoldWhen,y
+            jeq @drop           ; dead, on the flagpole...
+            lda Player_State
+            cmp #3
+            jeq @drop           ; climbing
+            jsr HoldPlace
+            lda TimerControl    ; (all stands still: he's growing or shrinking)
+            bne @show
+            ldy GameEngineSubroutine
+            cpy #8
+            bne @show
+            bit A_B_Buttons
+            bvc @kick
+            lda EnemyIntervalTimer,x
+            bne @show
+            ; it wakes up in his hands
+            jsr OutOfWall
+            lda #$ff
+            sta HeldSlot
+            lda #0
+            sta Enemy_State,x
+            lda Enemy_CollisionBits,x
+            and #$fe
+            sta Enemy_CollisionBits,x
+            ldy PlayerFacingDir     ; and walks into him
+            lda WakeDir-1,y
+            sta Enemy_MovingDir,x
+            lda WakeSpeed-1,y
+            sta Enemy_X_Speed,x
+            jmp @show
+@kick:      jsr OutOfWall
+            lda #$ff
+            sta HeldSlot
+            ldy PlayerFacingDir
+            tya
+            sta Enemy_MovingDir,x
+            lda KickSpeed-1,y
+            sta Enemy_X_Speed,x
+            lda #0
+            sta ShellChainCounter,x
+            lda #8
+            sta Square1SoundQueue
+            lda Enemy_CollisionBits,x   ; he has to get clear of it before
+            ora #1                      ; touching it counts again
+            sta Enemy_CollisionBits,x
+@show:      lda Player_SprAttrib    ; behind the pipe when he is
+            and #$20
+            sta Enemy_SprAttrib,x
+            jsr GetEnemyOffscreenBits
+            jsr RelativeEnemyPosition
+            jsr EnemyGfxHandler
+            jsr GetEnemyBoundBox
+            cpx HeldSlot
+            bne @x
+            jsr EnemiesCollision
+            lda ShellChainCounter,x ; it hit something: that's the end of both
+            beq @x
+            lda #$ff
+            sta HeldSlot
+            jsr ShellOrBlockDefeat
+@x:         sec
+            rts
+@drop:      lda #$ff
+            sta HeldSlot
+            lda #$22            ; it falls off the screen, like a defeated one
+            sta Enemy_State,x   ; (it would come to rest on the flagpole)
+            jmp @show
+
+; the shell goes in front of him, a little off the ground
+HoldPlace:  ldy PlayerFacingDir
+            lda Player_SprAttrib    ; close to him while he's in a pipe
+            and #$20
+            beq @far
+            ldy #3
+@far:       lda Player_X_Position
+            clc
+            adc HoldLo-1,y
+            sta Enemy_X_Position,x
+            lda Player_PageLoc
+            adc HoldHi-1,y
+            sta Enemy_PageLoc,x
+            ldy #5
+            lda PlayerSize      ; higher when he's big and standing up
+            ora CrouchingFlag
+            bne @y
+            ldy #0
+@y:         tya
+            clc
+            adc Player_Y_Position
+            sta Enemy_Y_Position,x
+            lda Player_Y_HighPos
+            adc #0
+            sta Enemy_Y_HighPos,x
+            rts
+
+; let go of it next to a wall: it would be inside, so put it where he is
+OutOfWall:  stx tFree
+            lda Enemy_Y_HighPos,x
+            cmp #1
+            bne @x
+            lda Enemy_Y_Position,x  ; the row its middle is in
+            clc
+            adc #16
+            bcs @x
+            sec
+            sbc #$20
+            bcc @x
+            and #$f0
+            cmp #$d0
+            bcs @x
+            tay
+            lda Enemy_X_Position,x  ; and the block-buffer column
+            clc
+            adc #8
+            sta FTmp
+            lda Enemy_PageLoc,x
+            adc #0
+            lsr a
+            ror FTmp
+            lda FTmp
+            lsr a
+            lsr a
+            lsr a
+            tax
+            jsr BBPointer
+            lda (ZP_BB),y
+            pha
+            asl a
+            rol a
+            rol a
+            and #3
+            tax
+            pla
+            cmp SolidFrom,x
+            bcc @x
+            ldx tFree
+            lda Player_X_Position
+            sta Enemy_X_Position,x
+            lda Player_PageLoc
+            sta Enemy_PageLoc,x
+@x:         ldx tFree
+            rts
+
 .segment "RODATA"
+; tables by PlayerFacingDir-1: right, left
+HoldLo:     .byte 11, <(-11), 0     ; (third: in a pipe)
+HoldHi:     .byte 0, $ff, 0
+KickSpeed:  .byte $30, <(-$30)
+WakeDir:    .byte 2, 1
+WakeSpeed:  .byte <(-8), 8
+; by GameEngineSubroutine: can he hold on to a shell then?
+HoldWhen:   .byte 1,0,1,1,0,0,0,1, 1,1,1,0,1
+; first solid metatile of each group of 64
+SolidFrom:  .byte $10, $61, $88, $c4
+; 100 200 400 800 1000 2000 4000 8000 1UP
+StarPoints: .byte 1, 2, 3, 5, 6, 7, 8, 10, 11
+; for the screen: white letters there, then the line under the top score
+RuleText:   .byte $23, $f2, 4, $58, $5a, $5a, $52
+            .byte $23, $2a, 12
+RuleTextLen = * - RuleText
+.charmap $20, $24
+.repeat 10, i
+.charmap $30+i, i
+.endrepeat
+.repeat 26, i
+.charmap $41+i, 10+i
+.endrepeat
+RuleNames:  .byte "NORMAL RULES"
+            .byte "HOLD SHELLS "
+            .byte " STAR 1UPS  "
+            .byte "HOLD AND 1UP"
 ; per enemy kind: bit 0 comes back after leaving the screen, bit 1 walks
 Comeback:
             .byte 3,0,3,3,0,1,3,1, 0,0,1,1,1,1,1,1     ; $00-$0F

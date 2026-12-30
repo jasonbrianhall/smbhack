@@ -78,6 +78,14 @@ def hooks(L):
         (0xAF76, bytes.fromhex('AD1F07'), b'\x4C' + w(L['T_Upd'])),
         # ScrollHandler -> camera that also scrolls left
         (0xAF93, bytes.fromhex('ADFF06'), b'\x4C' + w(L['T_Scroll'])),
+        # GameMenuRoutine: ldy #0 / lda SavedJoypad1Bits -> also the optional rules
+        (0x8245, bytes.fromhex('A000ADFC06'), b'\x20' + w(L['T_Menu']) + b'\xEA' * 2),
+        # RunNormalEnemies: lda #0 / sta Enemy_SprAttrib,x -> not for a carried shell
+        (0xC8E0, bytes.fromhex('A9009DC503'), b'\x20' + w(L['T_Enemy']) + b'\xEA' * 2),
+        # PlayerEnemyCollision: jmp ShellOrBlockDefeat with the star on
+        (0xD88F, bytes.fromhex('4C95D7'), b'\x4C' + w(L['T_Star'])),
+        # kicking a shell: lda #8 / sta Square1SoundQueue -> or pick it up
+        (0xD8D3, bytes.fromhex('A90885FF'), b'\x20' + w(L['T_Kick']) + b'\xEA'),
         # VineObjectHandler: jsr EraseEnemyObject -> remember the vine
         (0xB98D, bytes.fromhex('2098C9'), b'\x20' + w(L['T_Vine'])),
         # ProcessEnemyData: jsr InitEnemyObject -> also note which record it was

@@ -10,6 +10,17 @@ Apply `smb-twoway.bps` to your ROM with Flips, or:
 The result is an MMC3 (mapper 4) ROM with 8KB of work RAM. Walk left and the
 screen follows; blocks you hit, coins and enemies come back as they were.
 
+### Optional rules
+On the title screen, Left and Right pick the rules (under the top score):
+- NORMAL RULES: the game as it was.
+- HOLD SHELLS: hold B when you touch a stomped koopa or buzzy beetle to carry it,
+  as in SMB3. Let go of B to kick it. It wakes up if you hold it too long.
+- STAR 1UPS: each enemy you hit with a star is worth more (100, 200, 400, 800,
+  1000, 2000, 4000, 8000), then every one is a 1-up until the star runs out.
+- HOLD AND 1UP: both.
+
+To start with other rules, change `RULES_AT_START` in `src/hack/twoway.s`.
+
 ## Build it yourself (needs cc65 and Python 3)
 
     make ROM=path/to/smb.nes
