@@ -14,7 +14,7 @@ for part in pattern.split(','):
     d, k = part[0], int(part[1:])
     for i in range(k):
         b = d + 'B' + ('A' if (i % 32) < 26 else '')
-        fl = ["poke 00CE %s" % FLOAT, "poke 009F 00", "poke 00B5 01"] if FLOAT else []
+        fl = ["poke 00CE %s" % FLOAT, "poke 009F 00", "poke 00B5 01", "poke 0716 01"] if FLOAT else []
         lines += ["poke 079F 30"] + fl + ["run 1 " + (d + 'B' if FLOAT else b), "dump /tmp/nt/%05d" % n]
         n += 1
 lines.append("shot /tmp/nt/end.ppm")

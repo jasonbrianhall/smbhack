@@ -917,9 +917,10 @@ NewUpd:     jsr EnemyUpkeep
             jmp MapStepRun      ; a pair from the copy in progress
 @decide:    lda NoBack
             jne @plain
-            ; tLp = pair at the screen's left edge. Pairs count mod 256 and
-            ; are compared as signed differences: after a castle loop the
-            ; game's own page numbers for the screen go below zero.
+            ; tLp = pair at the screen's left edge. Pairs count mod 256. An
+            ; area can have up to 240 of them (8-1 goes well past 128), so
+            ; they aren't signed numbers. After a castle loop the game's own
+            ; page numbers for the screen go below zero ($E0 and up).
             lda ScreenLeft_X_Pos
             lsr a
             lsr a
@@ -938,10 +939,8 @@ NewUpd:     jsr EnemyUpkeep
             sta tWant
             lda WinHi           ; WinHi < tLp+12: a pair to draw on the right
             sec
-            sbc tWant
-            bvc @s1
-            eor #$80
-@s1:        bpl @back
+            sbc tWant           ; (never 128 or more apart: the sign of the
+            bpl @back           ; difference mod 256 tells)
             lda WinHi
             cmp Fpair
             beq @parse
@@ -961,23 +960,18 @@ NewUpd:     jsr EnemyUpkeep
             sta ScrollThirtyTwo
             FAR AreaParserTaskHandler
             rts
-@back:      lda tLp             ; tWant = max(tLp-4, BackPair)
+@back:      lda ScreenLeft_PageLoc  ; tWant = max(tLp-4, BackPair)
+            cmp #$e0            ; page below zero (castle loop)
+            bcs @min
+            lda tLp
             sec
             sbc #4
-            sta tWant
-            sec
-            sbc BackPair
-            bvc @s2
-            eor #$80
-@s2:        bpl @b2
-            lda BackPair
-            sta tWant
-@b2:        lda tWant           ; WinLo > tWant: a pair to draw on the left
-            sec
-            sbc WinLo
-            bvc @s3
-            eor #$80
-@s3:        bpl @r
+            bcc @min
+            cmp BackPair
+            bcs @b2
+@min:       lda BackPair
+@b2:        cmp WinLo           ; WinLo > tWant: a pair to draw on the left
+            bcs @r
             dec WinLo
             lda WinLo
             jsr StartPair
